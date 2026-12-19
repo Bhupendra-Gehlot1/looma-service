@@ -20,7 +20,11 @@ export interface AppConfig extends Env {
 export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
   loadDotEnv(source.NODE_ENV);
 
-  const env = validateEnv({ ...process.env, ...source });
+  const merged = { ...process.env, ...source };
+  if (merged.COOKIE_SECURE === undefined) {
+    merged.COOKIE_SECURE = merged.NODE_ENV === 'production' ? 'true' : 'false';
+  }
+  const env = validateEnv(merged);
 
   return {
     ...env,

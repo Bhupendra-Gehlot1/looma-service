@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 
-import { ConflictError, ForbiddenError, NotFoundError } from '../src/common/errors/domain-errors';
+import { ConflictError, NotFoundError } from '../src/common/errors/domain-errors';
 import {
   GitPagesStore,
   isValidSlug,
   parsePage,
   serializePage,
+  type PageChange,
 } from '../src/services/pages-git.store';
 import { githubRepoOf, type GithubPrs } from '../src/services/pages-github';
 import { DecapService } from '../src/services/decap.service';
@@ -32,7 +33,7 @@ before(() => {
 after(() => rmSync(root, { recursive: true, force: true }));
 
 let n = 0;
-const fresh = (remote?: string, requireChecker = false) => {
+const fresh = (remote?: string) => {
   const gitDir = path.join(root, `repo-${++n}.git`);
   return {
     gitDir,
@@ -41,7 +42,6 @@ const fresh = (remote?: string, requireChecker = false) => {
       baseBranch: 'main',
       contentDir: 'content/pages',
       remote,
-      requireChecker,
     }),
   };
 };
@@ -86,7 +86,7 @@ describe('page file format', () => {
   });
 });
 
-describe('pages in git (maker/checker)', () => {
+describe('pages in git', () => {
   afterEach(() => undefined);
 
   it('creates the repository on first use and starts empty', async () => {
@@ -95,7 +95,7 @@ describe('pages in git (maker/checker)', () => {
     assert.deepEqual(await store.changes(), []);
   });
 
-  it('keeps an edit out of the published branch until someone else approves it', async () => {
+  it('publishes a change and records the maker and approver', async () => {
     const { store, gitDir } = fresh();
     const change = await store.submit('terms', 'Terms', 'First draft', null, asha);
 
@@ -112,7 +112,7 @@ describe('pages in git (maker/checker)', () => {
       ['terms'],
     );
 
-    // The maker wrote it, the checker published it; both are in git.
+    // The maker wrote it and a different editor approved it; both are in git.
     assert.equal(git(gitDir, 'log', '-1', '--format=%an|%cn', 'main').trim(), 'Asha|ben');
     assert.match(
       git(gitDir, 'log', '-1', '--format=%B', 'main'),
@@ -120,22 +120,11 @@ describe('pages in git (maker/checker)', () => {
     );
   });
 
-  it('lets anyone approve their own change unless a checker is required', async () => {
+  it('lets the maker approve their own change, in any letter case', async () => {
     const { store } = fresh();
     const change = await store.submit('terms', 'Terms', 'x', null, asha);
-    const page = await store.approve(change.id, asha);
+    const page = await store.approve(change.id, { ...asha, email: 'ASHA@example.test' });
     assert.equal(page.slug, 'terms');
-  });
-
-  it('will not let you approve your own change, in any letter case', async () => {
-    const { store } = fresh(undefined, true);
-    const change = await store.submit('terms', 'Terms', 'x', null, asha);
-    await assert.rejects(store.approve(change.id, asha), ForbiddenError);
-    await assert.rejects(
-      store.approve(change.id, { ...asha, email: 'ASHA@example.test' }),
-      ForbiddenError,
-    );
-    assert.deepEqual(await store.list(), []);
   });
 
   it('refuses to edit a page that moved on since it was opened', async () => {
@@ -477,28 +466,104 @@ describe('Decap backend', () => {
 });
 
 describe('publishing through GitHub checks', () => {
-  const setup = (state: 'pending' | 'failed' | 'passed', waitMs = 2000) => {
-    const { store } = fresh();
+  const COMMIT = 'a'.repeat(40);
+  const MERGE_COMMIT = 'b'.repeat(40);
+
+  interface Harness {
+    pages: PagesService;
+    merged: string[];
+    mergeCalls: string[];
+    pr: { number: number; merged: boolean; mergeCommit: string | null };
+    decap: DecapService;
+  }
+
+  const makeHarness = (
+    store: GitPagesStore,
+    state: 'pending' | 'failed' | 'passed',
+    waitMs = 2000,
+  ): Harness => {
     const merged: string[] = [];
+    const mergeCalls: string[] = [];
+    const pr = { number: 1, merged: false, mergeCommit: MERGE_COMMIT };
     const prs = {
       open: () => Promise.resolve('https://github.com/o/r/pull/1'),
       openByChange: () => Promise.resolve(new Map()),
       checks: () =>
         Promise.resolve({ state, failing: state === 'failed' ? ['validate-page'] : [] }),
-      // GitHub merges the pull request; here the store stands in for the merged branch.
-      merge: (change: { id: string }, who: { email: string }) => {
+      status: () =>
+        pr.merged
+          ? {
+              number: pr.number,
+              state: 'closed' as const,
+              merged: true,
+              mergeCommit: MERGE_COMMIT,
+              sha: COMMIT,
+            }
+          : {
+              number: pr.number,
+              state: 'open' as const,
+              merged: false,
+              mergeCommit: null,
+              sha: COMMIT,
+            },
+      // GitHub merges the pull request; the store stands in for the merged branch.
+      merge: async (change: { id: string }, who: { email: string }) => {
+        mergeCalls.push(who.email);
+        if (pr.merged) return MERGE_COMMIT;
         merged.push(who.email);
-        return store.approve(change.id, { email: 'bot@x', name: null }).then(() => undefined);
+        pr.merged = true;
+        await store.approve(change.id, { email: 'bot@x', name: null });
+        return MERGE_COMMIT;
       },
     };
     const pages = new PagesService(store, prs as unknown as GithubPrs, {
       publishViaPr: true,
       publishWaitMs: waitMs,
     });
-    return { pages, merged, decap: new DecapService(pages, 'content/pages') };
+    return { pages, merged, mergeCalls, pr, decap: new DecapService(pages, 'content/pages') };
+  };
+
+  const setup = (state: 'pending' | 'failed' | 'passed', waitMs = 2000) => {
+    const { store } = fresh();
+    return makeHarness(store, state, waitMs);
   };
   const send = (pages: PagesService) =>
     pages.submitRaw('terms', '---\ntitle: Terms\n---\nv1\n', 'pages', asha);
+
+  const until = async (predicate: () => boolean, timeoutMs = 3000) => {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs) throw new Error('timed out waiting for condition');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  /**
+   * Keeps a snapshot of a change (and its blob) even after the real store consumes the
+   * change branch, so a retry can still load the change the way a live process would
+   * (the local change ref survives a GitHub merge).
+   */
+  const snapshotStore = (store: GitPagesStore): GitPagesStore => {
+    const cache = new Map<string, { change: PageChange; blob: string }>();
+    const load = async (id: string) => {
+      if (!cache.has(id)) {
+        const change = await store.change(id);
+        cache.set(id, { change, blob: await store.changeBlob(id) });
+      }
+      return cache.get(id)!;
+    };
+    return {
+      change: (id: string) => load(id).then((entry) => entry.change),
+      changeBlob: (id: string) => load(id).then((entry) => entry.blob),
+      changes: () => store.changes(),
+      submitRaw: (...args: Parameters<GitPagesStore['submitRaw']>) => store.submitRaw(...args),
+      approve: (...args: Parameters<GitPagesStore['approve']>) => store.approve(...args),
+      refresh: () => store.refresh(),
+      get: (slug: string) => store.get(slug),
+      list: () => store.list(),
+      discard: (id: string) => store.discard(id),
+    } as unknown as GitPagesStore;
+  };
 
   it('refuses to publish while checks are running or failed, and says why', async () => {
     for (const [state, text] of [
@@ -512,8 +577,8 @@ describe('publishing through GitHub checks', () => {
     }
   });
 
-  it('merges once checks pass and answers only after the page-live callback', async () => {
-    const { pages, merged } = setup('passed');
+  it('merges once checks pass and answers only after the matching callback', async () => {
+    const { pages, merged, pr } = setup('passed');
     const change = await send(pages);
     let answered = false;
     const publishing = pages.approve(change.id, ben).then((page) => {
@@ -521,12 +586,11 @@ describe('publishing through GitHub checks', () => {
       return page;
     });
     // Git runs a few commands before the merge happens; wait for it, not for a fixed time.
-    for (let i = 0; i < 100 && merged.length === 0; i++)
-      await new Promise((r) => setTimeout(r, 50));
+    await until(() => merged.length === 1);
     assert.deepEqual(merged, ['ben@example.test']);
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(answered, false, 'waits while the page is going live');
-    await pages.markLive(['terms']);
+    await pages.markLive(['terms'], { commit: pr.mergeCommit });
     assert.equal((await publishing).title, 'Terms');
   });
 
@@ -534,6 +598,128 @@ describe('publishing through GitHub checks', () => {
     const { pages } = setup('passed', 50);
     const change = await send(pages);
     assert.equal((await pages.approve(change.id, ben)).slug, 'terms');
+  });
+
+  it('retries an already merged pull request without merging again', async () => {
+    const { store } = fresh();
+    const { pages, merged, mergeCalls, pr } = makeHarness(snapshotStore(store), 'passed');
+    const change = await send(pages);
+    const first = pages.approve(change.id, ben);
+    await until(() => merged.length === 1);
+    await pages.markLive([change.slug], { commit: pr.mergeCommit });
+    await first;
+
+    const retry = await pages.approve(change.id, ben);
+    assert.equal(mergeCalls.length, 1, 'the merged PR must not be merged again');
+    assert.equal(retry.slug, 'terms');
+    assert.equal(retry.title, 'Terms');
+  });
+
+  it('retries a merged publication even when the first callback never arrived', async () => {
+    const { store } = fresh();
+    const { pages, merged, mergeCalls } = makeHarness(snapshotStore(store), 'passed', 100);
+    const change = await send(pages);
+    const first = await pages.approve(change.id, ben);
+    assert.equal(first.slug, 'terms');
+    assert.equal(merged.length, 1);
+
+    const retry = await pages.approve(change.id, ben);
+    assert.equal(mergeCalls.length, 1);
+    assert.equal(retry.slug, 'terms');
+  });
+
+  it('succeeds when the merge succeeded but the store refresh fails', async () => {
+    const { store } = fresh();
+    const wrapped = {
+      change: (id: string) => store.change(id),
+      changes: () => store.changes(),
+      submitRaw: (...args: Parameters<GitPagesStore['submitRaw']>) => store.submitRaw(...args),
+      approve: (...args: Parameters<GitPagesStore['approve']>) => store.approve(...args),
+      refresh: () => {
+        throw new Error('refresh exploded');
+      },
+      get: (slug: string) => store.get(slug),
+      list: () => store.list(),
+      changeBlob: (id: string) => store.changeBlob(id),
+      discard: (id: string) => store.discard(id),
+    } as unknown as GitPagesStore;
+
+    const { pages, merged } = makeHarness(wrapped, 'passed', 100);
+    const change = await send(pages);
+    const page = await pages.approve(change.id, ben);
+    await until(() => merged.length === 1);
+    assert.equal(page.slug, 'terms');
+    assert.equal(page.title, 'Terms');
+    assert.match(page.body, /v1/);
+  });
+
+  it('succeeds when the merge succeeded but reading the live page fails', async () => {
+    const { store } = fresh();
+    let failGet = false;
+    const base = snapshotStore(store);
+    const wrapped = {
+      ...base,
+      get: async (slug: string) => {
+        if (failGet) throw new Error('get exploded');
+        return store.get(slug);
+      },
+    } as unknown as GitPagesStore;
+
+    const { pages } = makeHarness(wrapped, 'passed', 100);
+    const change = await send(pages);
+    failGet = true;
+    const page = await pages.approve(change.id, ben);
+    assert.equal(page.slug, 'terms');
+    assert.equal(page.title, 'Terms');
+    assert.match(page.body, /v1/);
+  });
+
+  it('does not let an old callback resolve a newer publish', async () => {
+    const { pages, merged, pr } = setup('passed', 5000);
+    const change = await send(pages);
+    let answered = false;
+    const publishing = pages.approve(change.id, ben).then(() => {
+      answered = true;
+    });
+    await until(() => merged.length === 1);
+    await new Promise((r) => setTimeout(r, 100));
+
+    await pages.markLive([change.slug], { commit: 'f'.repeat(40) }); // old/wrong commit
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(answered, false, 'an old callback must not resolve the new publish');
+
+    await pages.markLive([change.slug], { commit: pr.mergeCommit });
+    await publishing;
+    assert.equal(answered, true);
+  });
+
+  it('ignores a callback without a commit for a correlated publish', async () => {
+    const { pages, merged, pr } = setup('passed', 5000);
+    const change = await send(pages);
+    let answered = false;
+    const publishing = pages.approve(change.id, ben).then(() => {
+      answered = true;
+    });
+    await until(() => merged.length === 1);
+    await new Promise((r) => setTimeout(r, 100));
+
+    await pages.markLive([change.slug]); // legacy, no commit
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(answered, false, 'a commit-less callback must not resolve a correlated publish');
+
+    await pages.markLive([change.slug], { commit: pr.mergeCommit });
+    await publishing;
+    assert.equal(answered, true);
+  });
+
+  it('handles duplicate matching callbacks idempotently', async () => {
+    const { pages, merged, pr } = setup('passed', 2000);
+    const change = await send(pages);
+    const publishing = pages.approve(change.id, ben);
+    await until(() => merged.length === 1);
+    await pages.markLive([change.slug], { commit: pr.mergeCommit });
+    await pages.markLive([change.slug], { commit: pr.mergeCommit });
+    assert.equal((await publishing).title, 'Terms');
   });
 
   it('shows Decap In review until checks pass, and blocks Ready before that', async () => {

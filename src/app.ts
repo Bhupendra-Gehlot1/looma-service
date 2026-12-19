@@ -105,7 +105,7 @@ export function createApp(container: Container): Express {
       '/auth',
       authRouter(services.auth, {
         domain: config.COOKIE_DOMAIN,
-        secure: config.COOKIE_SECURE ? config.COOKIE_SECURE === 'true' : config.isProduction,
+        secure: config.COOKIE_SECURE === 'true',
         accessTtl: config.JWT_ACCESS_TTL_SECONDS,
         refreshTtl: config.JWT_REFRESH_TTL_SECONDS,
         base: GLOBAL_PREFIX,

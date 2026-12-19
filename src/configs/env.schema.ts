@@ -74,8 +74,8 @@ export const envSchema = z
     JWT_REFRESH_TTL_SECONDS: z.coerce.number().int().min(300).max(7_776_000).default(2_592_000),
     /** Parent domain for the session cookies when the admin UI and this service are on sibling hosts. Unset: host-only cookies (localhost). */
     COOKIE_DOMAIN: z.string().min(1).optional(),
-    /** Secure cookies. Default: on in production. */
-    COOKIE_SECURE: z.enum(['true', 'false']).optional(),
+    /** Secure cookies. Set by `loadConfig` from `NODE_ENV` (true in production). */
+    COOKIE_SECURE: z.enum(['true', 'false']),
     /**
      * Server secret mixed into every registered person's password before it is hashed, so the
      * account files kept in GitHub are useless without it. Unset: registration is off (the
@@ -116,7 +116,7 @@ export const envSchema = z
     DELIVERY_CACHE_MAX_AGE_SECONDS: z.coerce.number().int().nonnegative().default(60),
 
     /**
-     * Markdown pages kept in git, edited with maker/checker. Set to the path of a
+     * Markdown pages kept in git, edited by anyone who can sign in. Set to the path of a
      * bare git repository (created on first use) to turn the Pages API on. Leave
      * unset and /admin/pages does not exist.
      */
@@ -146,12 +146,6 @@ export const envSchema = z
     PAGES_GITHUB_APP_ID: z.string().min(1).optional(),
     PAGES_GITHUB_APP_INSTALLATION_ID: z.string().min(1).optional(),
     PAGES_GITHUB_APP_PRIVATE_KEY: z.string().min(1).optional(),
-    /** 'true': a different person than the maker must approve (maker/checker). Default 'false': any editor can approve and publish. */
-    PAGES_REQUIRE_CHECKER: z
-      .enum(['true', 'false'])
-      .default('false')
-      .transform((v) => v === 'true'),
-
     /**
      * 'true': Publish needs every check on the change's GitHub pull request to pass, then
      * Looma merges that pull request and waits for the page-live callback. Needs a GitHub

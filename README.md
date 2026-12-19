@@ -12,9 +12,9 @@ this service talks to git/GitHub itself. Allowed browser origins are listed in
 
 ## How a page goes live
 
-1. Sign-in: Looma's own password sign-in (below). No roles: whoever is in `LOOMA_USERS`
-   can publish; other signed-in people can approve their own changes unless a checker
-   is required.
+1. Sign-in: Looma's own password sign-in (below). There are no publishing roles or
+   maker/checker rules: anyone signed in, including a guest session, can publish their
+   own change. Admins (`LOOMA_USERS`) can also edit the public guest pages.
 2. **Save** in Decap makes the bot (GitHub App "Looma Publisher") push `cms/<id>` and
    open a pull request into `main`. The PR body and commits carry the saver's name
    and email.
@@ -55,11 +55,14 @@ holding a scrypt hash of `HMAC-SHA256(PASSWORD_PEPPER, password)`. No email, no 
 password, and the file is useless without the pepper. Unset `PASSWORD_PEPPER` and
 registration is off.
 
-**Guests** need nothing: guest pages (`content/pages/<slug>.md`) are public and edited
-by admins (`LOOMA_USERS`, `{ username, name?, passwordHash }`; `npm run user:hash`).
-Everyone else who registers gets a folder, `content/users/<username>/<slug>.md`, that
-only they can read through the API (`GET /content/me/pages[/:slug]`) or edit in Decap
-(collections named `my-*`). The service refuses a write into anyone else's folder.
+**Guests** need nothing: choose "Browse as guest" for a guest session. A guest can add
+new pages to `content/pages/<slug>.md` but cannot change a guest page that is already
+live; admins (`LOOMA_USERS`, `{ username, name?, passwordHash }`; `npm run user:hash`)
+can edit guest pages. Everyone else who registers gets a folder,
+`content/users/<username>/<slug>.md`, that only they can write (and read through the
+management API `GET /content/me/pages[/:slug]`); published pages also have a public
+link at `/<username>/<slug>` but are not listed on `/guest`. The service refuses a
+write into anyone else's folder.
 
 Browsers on a sibling origin call this service with credentials: list the UI origin in
 `CORS_ALLOWED_ORIGINS`, set `COOKIE_DOMAIN` to the shared parent domain when needed,
@@ -100,6 +103,24 @@ pages flow on. See `.env.example` for every setting, including the GitHub App
 `CORS_ALLOWED_ORIGINS` (env, comma-separated, exact matches) is the allow-list of
 browser origins, for example the admin UI's address. It replaces any gateway CORS
 plugin. With no gateway, the UI's origin must be listed explicitly.
+
+## PR publishing and durability
+
+With `PAGES_PUBLISH_VIA_PR=true`, Publish is refused until the PR checks pass, then
+Looma merges the PR and waits for the `page-live` callback. This needs:
+
+- `PAGES_GIT_REMOTE` pointing at the content repo (GitHub) plus a token or GitHub App
+  credentials (`PAGES_GITHUB_APP_*`), and `PAGES_CALLBACK_SECRET` shared with the
+  looma-templates repository secret `LOOMA_CALLBACK_SECRET`.
+- the `validate-pages` workflow on `main`. With no checks, GitHub reports the PR as
+  pending and Publish stays refused. `page-live` sends the merge commit; a callback
+  without that commit no longer resolves a waiting Publish.
+- a durable `PAGES_GIT_DIR` (persistent disk) or the remote. `PAGES_GIT_DIR` alone is
+  ephemeral on Render and is lost on restart/redeploy; accounts live in the same
+  repository (`accounts/<username>/account.md`), so they are lost too.
+
+In production also use `AUTH_MODE=jwt`, `COOKIE_SECURE=true`, an exact
+`CORS_ALLOWED_ORIGINS`, and real `JWT_SECRET`/`PASSWORD_PEPPER` values.
 
 ## Environments
 

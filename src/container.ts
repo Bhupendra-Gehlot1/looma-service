@@ -78,8 +78,34 @@ export function createContainer(overrides: ContainerOverrides = {}): Container {
       baseBranch: config.PAGES_BASE_BRANCH,
       remote: config.PAGES_GIT_REMOTE,
       token: githubToken,
-      requireChecker: config.PAGES_REQUIRE_CHECKER,
     });
+
+  const prs =
+    githubRepoOf(config.PAGES_GIT_REMOTE) && githubToken
+      ? new GithubPrs(
+          {
+            repo: githubRepoOf(config.PAGES_GIT_REMOTE) as string,
+            token: githubToken,
+            base: config.PAGES_BASE_BRANCH,
+          },
+          logger.child({ component: 'pages-github' }),
+        )
+      : undefined;
+
+  // PR publishing must never silently degrade to direct publishing in production:
+  // without a GitHub remote and credentials, checks/merge/callback would be skipped.
+  if (config.PAGES_PUBLISH_VIA_PR) {
+    const missing = !config.PAGES_GIT_DIR
+      ? 'PAGES_GIT_DIR is not set'
+      : !prs
+        ? 'PAGES_GIT_REMOTE is not a github.com URL or no GitHub token/App credentials are set'
+        : null;
+    if (missing) {
+      const message = `PAGES_PUBLISH_VIA_PR=true requires ${missing}. Refusing to start in production so publishing cannot bypass checks.`;
+      if (config.isProduction) throw new Error(message);
+      logger.warn(`${message} (non-production: direct publishing is active)`);
+    }
+  }
 
   const pages = config.PAGES_GIT_DIR
     ? new PagesService(
@@ -88,20 +114,12 @@ export function createContainer(overrides: ContainerOverrides = {}): Container {
           contentDir: config.PAGES_CONTENT_DIR,
           usersDir: config.PAGES_USERS_DIR,
         }),
-        githubRepoOf(config.PAGES_GIT_REMOTE) && githubToken
-          ? new GithubPrs(
-              {
-                repo: githubRepoOf(config.PAGES_GIT_REMOTE) as string,
-                token: githubToken,
-                base: config.PAGES_BASE_BRANCH,
-              },
-              logger.child({ component: 'pages-github' }),
-            )
-          : undefined,
+        prs,
         {
           publishViaPr: config.PAGES_PUBLISH_VIA_PR,
           publishWaitMs: config.PAGES_PUBLISH_WAIT_MS,
         },
+        logger.child({ component: 'pages' }),
       )
     : undefined;
 

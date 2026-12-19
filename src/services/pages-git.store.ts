@@ -7,17 +7,17 @@ import path from 'node:path';
 
 import { parse as parseYaml } from 'yaml';
 
-import { ConflictError, ForbiddenError, NotFoundError } from '../common/errors/domain-errors';
+import { ConflictError, NotFoundError } from '../common/errors/domain-errors';
 import { resolveToken, type TokenSource } from './github-app';
 
 /**
  * Markdown pages kept in a git repository. A page is `<contentDir>/<slug>.md`
  * on the base branch; that branch is what the public site is built from.
  *
- * Every edit is a *change*: one commit on its own `cms/<id>` branch that nobody
- * can publish until a different person approves it (maker/checker). Approving
+ * Every edit is a *change*: one commit on its own `cms/<id>` branch. Approving
  * writes the commit onto the base branch and, when a remote is configured,
- * pushes it, so GitHub is where the content lives.
+ * pushes it, so GitHub is where the content lives. Anyone who can sign in can
+ * approve, including the author.
  *
  * Only git plumbing is used against a bare repository (hash-object, update-index
  * on a throwaway index, commit-tree, update-ref). There is no working tree, so
@@ -79,8 +79,6 @@ export interface PagesStoreOptions {
   remote?: string | undefined;
   /** Access token for an https remote (e.g. a GitHub token). Sent as a header, never put in the URL or logged. */
   token?: TokenSource | undefined;
-  /** When true, the person who wrote a change cannot approve it. Off by default: any editor can publish. */
-  requireChecker?: boolean | undefined;
 }
 
 class GitError extends Error {
@@ -215,6 +213,28 @@ export class GitPagesStore {
     });
   }
 
+  /**
+   * The blob that holds a proposed change's file, used when a merge is confirmed but the
+   * live page cannot be read (so the caller can still return the merged content). The
+   * change branch may have been deleted remotely; the local ref is still the proposed commit.
+   */
+  async changeBlob(id: string): Promise<string> {
+    return this.exclusive(async () => {
+      await this.prepare(false);
+      if (!CHANGE_ID.test(id)) throw new NotFoundError('Change', id);
+      const ref = this.changeRef(id);
+      let slug = '';
+      try {
+        const message = await this.git(['show', '-s', '--format=%B', ref]);
+        slug = /^Looma-Slug:\s*(.+)$/m.exec(message)?.[1]?.trim() ?? '';
+      } catch {
+        throw new NotFoundError('Change', id);
+      }
+      if (!isValidKey(slug)) throw new NotFoundError('Change', id);
+      return (await this.blobAt(ref, slug)) ?? (await this.change(id)).baseBlob ?? '';
+    });
+  }
+
   // ---- writes ------------------------------------------------------------
 
   /** Proposes `title`/`body` for `slug`. `baseBlob` is what the editor started from. */
@@ -286,18 +306,11 @@ export class GitPagesStore {
     });
   }
 
-  /** Publishes a change. With `requireChecker`, it must be somebody other than its maker. */
-  approve(id: string, checker: GitIdentity): Promise<Page> {
+  /** Publishes a change; the author can publish their own change. */
+  approve(id: string, approver: GitIdentity): Promise<Page> {
     return this.exclusive(async () => {
       await this.prepare(true);
       const change = await this.loadChange(id);
-
-      if (
-        this.options.requireChecker &&
-        change.maker.email.toLowerCase() === checker.email.toLowerCase()
-      ) {
-        throw new ForbiddenError('A different person has to approve your change.');
-      }
 
       const head = await this.head();
       const current = await this.blobAt(head, change.slug);
@@ -314,13 +327,13 @@ export class GitPagesStore {
       const message =
         `Edit page ${change.slug}\n\n` +
         `Looma-Slug: ${change.slug}\nLooma-Maker: ${clean(change.maker.email)}\n` +
-        `Looma-Approved-By: ${clean(checker.email)}\n`;
+        `Looma-Approved-By: ${clean(approver.email)}\n`;
       const commit = await this.commitWithFile(
         head,
         change.slug,
         blob,
         change.maker,
-        checker,
+        approver,
         message,
         (await this.git(['rev-parse', ref])).trim(),
       );
@@ -343,7 +356,7 @@ export class GitPagesStore {
     });
   }
 
-  /** Throws a change away — the maker withdrawing it, or a checker turning it down. */
+  /** Throws a change away — the maker withdrawing it, or the maker turning it down. */
   discard(id: string): Promise<PageChange> {
     return this.exclusive(async () => {
       await this.prepare(true);

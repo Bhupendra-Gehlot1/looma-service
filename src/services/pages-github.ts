@@ -12,6 +12,16 @@ export interface ChecksResult {
   failing: string[];
 }
 
+/** What GitHub says about a change's pull request, including whether it is already merged. */
+export interface PullRequestStatus {
+  number: number;
+  state: 'open' | 'closed';
+  merged: boolean;
+  /** The merge commit when the PR is merged; null when GitHub omits it. */
+  mergeCommit: string | null;
+  sha: string;
+}
+
 const FAILED_CONCLUSIONS = new Set([
   'failure',
   'cancelled',
@@ -101,6 +111,56 @@ export class GithubPrs {
     return { number: pr.number, sha: pr.head.sha };
   }
 
+  private toStatus(pr: {
+    number: number;
+    state: string;
+    merged: boolean;
+    merge_commit?: { sha?: string } | null;
+    head: { sha: string };
+  }): PullRequestStatus {
+    return {
+      number: pr.number,
+      state: pr.state === 'open' ? 'open' : 'closed',
+      merged: pr.merged,
+      mergeCommit: pr.merge_commit?.sha ?? null,
+      sha: pr.head.sha,
+    };
+  }
+
+  /**
+   * The pull request for a change whether it is open, closed, or already merged, or
+   * null when there is none. A retry after a lost response uses this to tell "already
+   * merged" (succeed idempotently) from "closed without merging" (a pre-merge failure).
+   */
+  async status(id: string): Promise<PullRequestStatus | null> {
+    const owner = this.options.repo.split('/')[0] ?? '';
+    const response = await this.call(
+      'GET',
+      `/pulls?state=all&head=${encodeURIComponent(`${owner}:cms/${id}`)}`,
+    );
+    const list = (await response.json()) as {
+      number: number;
+      state: string;
+      merged: boolean;
+      merge_commit?: { sha?: string } | null;
+      head: { sha: string };
+    }[];
+    const pr = list[0];
+    return pr ? this.toStatus(pr) : null;
+  }
+
+  private async statusByNumber(number: number): Promise<PullRequestStatus | null> {
+    const response = await this.call('GET', `/pulls/${number}`);
+    const pr = (await response.json()) as {
+      number: number;
+      state: string;
+      merged: boolean;
+      merge_commit?: { sha?: string } | null;
+      head: { sha: string };
+    };
+    return this.toStatus(pr);
+  }
+
   /**
    * Whether every check on the change's pull request has passed. No checks yet counts as
    * pending (a workflow may not have started), so an empty answer never lets a page through.
@@ -132,11 +192,15 @@ export class GithubPrs {
   /**
    * Merges the change's pull request. The people involved go in the commit message, so
    * GitHub is the audit trail: who saved it and who published it.
+   *
+   * Resolves with the merge commit SHA (or null if GitHub omits it). If the pull request
+   * was already merged — for example another attempt won the race — this returns the
+   * existing merge commit instead of failing.
    */
   async merge(
     change: PageChange,
     publisher: { email: string; name: string | null },
-  ): Promise<void> {
+  ): Promise<string | null> {
     const { number, sha } = await this.pullFor(change.id);
     const response = await this.send('PUT', `/pulls/${number}/merge`, {
       merge_method: 'merge',
@@ -148,15 +212,25 @@ export class GithubPrs {
         `Looma-Published-By: ${who(publisher)}`,
       ].join('\n'),
     });
-    if (!response.ok) {
-      const detail = ((await response.json().catch(() => ({}))) as { message?: string }).message;
-      // 405: not mergeable (required checks not green, conflict). 409: the branch moved on.
-      throw new ConflictError(`GitHub did not merge the change: ${detail ?? response.status}`);
+    if (response.ok) {
+      const data = (await response.json().catch(() => ({}))) as {
+        merge_commit?: { sha?: string } | null;
+      };
+      // Merged: the branch has done its job. A leftover branch is harmless, so this is best effort.
+      await this.send('DELETE', `/git/refs/heads/cms/${change.id}`).catch((error: unknown) => {
+        this.logger.warn({ err: error, change: change.id }, 'could not delete the merged branch');
+      });
+      return data.merge_commit?.sha ?? null;
     }
-    // Merged: the branch has done its job. A leftover branch is harmless, so this is best effort.
-    await this.send('DELETE', `/git/refs/heads/cms/${change.id}`).catch((error: unknown) => {
-      this.logger.warn({ err: error, change: change.id }, 'could not delete the merged branch');
-    });
+    // 405: not mergeable (required checks not green, conflict) or already merged; 409: the branch moved.
+    // If it is already merged, treat that as success rather than a pre-merge failure.
+    const existing = await this.statusByNumber(number).catch(() => null);
+    if (existing?.merged) {
+      await this.send('DELETE', `/git/refs/heads/cms/${change.id}`).catch(() => undefined);
+      return existing.mergeCommit;
+    }
+    const detail = ((await response.json().catch(() => ({}))) as { message?: string }).message;
+    throw new ConflictError(`GitHub did not merge the change: ${detail ?? response.status}`);
   }
 
   private async call(method: string, path: string, body?: unknown): Promise<Response> {

@@ -1,3 +1,5 @@
+import type { Logger } from 'pino';
+
 import { ConflictError, NotFoundError } from '../common/errors/domain-errors';
 import type { CurrentUser } from '../common/request-context';
 import type { ChecksResult, GithubPrs } from './pages-github';
@@ -12,10 +14,10 @@ export type ChangeDetail = ChangeView & {
 };
 
 /**
- * Pages kept in git, with maker/checker: nobody publishes their own edit.
+ * Pages kept in git.
  *
- * There are no roles. Anyone who can sign in can write a change and anyone
- * *else* who can sign in can approve it; the store enforces the "else".
+ * There are no roles or maker/checker rules. Anyone who can sign in (including a
+ * guest) can write a change and publish it.
  */
 const PUBLISHED_TTL_MS = 30_000;
 
@@ -30,16 +32,36 @@ export interface PagesServiceOptions {
   publishWaitMs?: number;
 }
 
+/** A wait for a specific merged publication; the callback must carry the same commit. */
+interface LiveWaiter {
+  slug: string;
+  commit: string | null;
+  resolve: () => void;
+  cancel: () => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 export class PagesService {
   private readonly published = new Map<string, { page: Page; at: number }>();
-  private readonly waiting = new Map<string, Set<() => void>>();
+  /** Waiters keyed by slug; a waiter records the merge commit it belongs to. */
+  private readonly waiting = new Map<string, Set<LiveWaiter>>();
+  /**
+   * Merge commits a callback has already seen. Covers the tiny gap between a merge
+   * returning and the waiter being registered: a callback that arrives in that gap is
+   * not lost.
+   */
+  private readonly recentLiveCommits = new Map<string, number>();
+  private readonly logger?: Logger;
 
   constructor(
     private readonly store: GitPagesStore,
     /** Only when the remote is on GitHub and there is a token. */
     private readonly prs?: GithubPrs,
     private readonly options: PagesServiceOptions = {},
-  ) {}
+    logger?: Logger,
+  ) {
+    this.logger = logger;
+  }
 
   /** True when publishing goes through GitHub checks and a pull request merge. */
   get gated(): boolean {
@@ -53,15 +75,40 @@ export class PagesService {
   }
 
   /**
-   * The pages went live (the callback from GitHub after the merge). Forgets the cached
-   * copies so the next read is fresh, and lets any Publish that is waiting answer.
+   * The pages went live (the page-live workflow's callback). Resolves the waiters whose
+   * merge commit matches, and invalidates the cache best-effort: a refresh failure must
+   * not fail an already-merged publication, so it is logged and retried in the background.
    */
-  async markLive(slugs: string[]): Promise<void> {
-    await this.store.refresh().catch(() => undefined);
+  async markLive(
+    slugs: string[],
+    meta?: { commit?: string | null; change?: string | null },
+  ): Promise<void> {
+    const commit = meta?.commit ?? null;
+    if (commit) this.noteLiveCommit(commit);
     for (const slug of slugs) {
-      this.published.delete(slug);
-      for (const done of this.waiting.get(slug) ?? []) done();
+      const waiters = this.waiting.get(slug);
+      if (!waiters) continue;
+      for (const waiter of [...waiters]) {
+        if (waiter.commit && commit && waiter.commit !== commit) {
+          this.logger?.warn(
+            { slug, waiterCommit: waiter.commit, callbackCommit: commit, change: meta?.change },
+            'ignoring a callback from an earlier publication',
+          );
+          continue;
+        }
+        if (waiter.commit && !commit) {
+          this.logger?.warn(
+            { slug, waiterCommit: waiter.commit, change: meta?.change },
+            'ignoring a callback without a commit for a correlated publication',
+          );
+          continue;
+        }
+        this.removeWaiter(waiter);
+        waiter.resolve();
+      }
+      if (waiters.size === 0) this.waiting.delete(slug);
     }
+    await this.refreshStoreForSlugs(slugs);
   }
 
   list(): Promise<PageSummary[]> {
@@ -146,7 +193,9 @@ export class PagesService {
   }
 
   async approve(id: string, actor: CurrentUser): Promise<Page> {
-    if (this.gated && this.prs) return this.publishViaPullRequest(this.prs, id, actor);
+    if (this.gated && this.prs) {
+      return this.publishViaPullRequest(this.prs, id, actor);
+    }
     const change = await this.store.change(id);
     const page = await this.store.approve(id, actor);
     this.published.delete(change.slug);
@@ -159,46 +208,176 @@ export class PagesService {
     actor: CurrentUser,
   ): Promise<Page> {
     const change = await this.store.change(id);
-    const checks = await prs.checks(id);
-    if (checks.state === 'pending') {
-      throw new ConflictError('Checks are still running on GitHub. Publish once they finish.');
-    }
-    if (checks.state === 'failed') {
+
+    // Detect an already-merged pull request first, so a retry after a lost response
+    // is idempotent and a merge is never reported as a pre-merge failure.
+    const existing = await prs.status(id);
+    if (!existing) {
       throw new ConflictError(
-        `Checks failed (${checks.failing.join(', ')}). Fix the page and save it again.`,
+        'This change has no pull request on GitHub. Save the page again to publish it.',
       );
     }
-    // Listen before merging: the callback can arrive as soon as the merge lands.
-    const live = this.waitForLive(change.slug);
-    try {
-      await prs.merge(change, actor);
-    } catch (error) {
-      live.cancel();
-      throw error;
+    let mergeCommit: string | null = existing.mergeCommit;
+    if (existing.merged) {
+      this.logger?.warn(
+        { change: id, slug: change.slug, pr: existing.number },
+        'publish retry: the pull request is already merged; continuing idempotently',
+      );
+    } else {
+      if (existing.state === 'closed') {
+        throw new ConflictError(
+          'The pull request was closed without merging. Save the page again to publish it.',
+        );
+      }
+      const checks = await prs.checks(id);
+      if (checks.state === 'pending') {
+        throw new ConflictError('Checks are still running on GitHub. Publish once they finish.');
+      }
+      if (checks.state === 'failed') {
+        throw new ConflictError(
+          `Checks failed (${checks.failing.join(', ')}). Fix the page and save it again.`,
+        );
+      }
+      // Re-check: a merge may have completed while the checks were running.
+      const current = await prs.status(id);
+      if (current?.merged) {
+        mergeCommit = current.mergeCommit;
+        this.logger?.warn(
+          { change: id, slug: change.slug, pr: current.number },
+          'publish: the pull request was merged while checking; continuing idempotently',
+        );
+      } else {
+        mergeCommit = await prs.merge(change, actor);
+        if (!mergeCommit) {
+          const after = await prs.status(id).catch(() => null);
+          if (after?.merged) mergeCommit = after.mergeCommit;
+        }
+      }
     }
-    await this.store.refresh();
-    this.published.delete(change.slug);
+
+    // The merge is confirmed from here. Listen for the matching callback, refresh the
+    // store best-effort (clearing the cache only when the refresh succeeds), and read
+    // the page. If the read fails, the merge still succeeded: return the change content.
+    const live = this.waitForLive(change.slug, mergeCommit);
+    await this.refreshStoreForSlugs([change.slug]);
     await live.done;
-    return this.store.get(change.slug);
+    try {
+      return await this.store.get(change.slug);
+    } catch (error) {
+      this.logger?.error(
+        { err: error, change: id, slug: change.slug, pr: existing.number },
+        'merge confirmed but the published page could not be read; returning the merged change content',
+      );
+      let blob = change.baseBlob ?? '';
+      try {
+        blob = await this.store.changeBlob(id);
+      } catch (blobError: unknown) {
+        this.logger?.warn(
+          { err: blobError, change: id, slug: change.slug },
+          'could not read the merged change blob',
+        );
+      }
+      return {
+        slug: change.slug,
+        title: change.title,
+        body: change.body,
+        raw: change.raw,
+        fields: change.fields,
+        blob,
+      };
+    }
   }
 
-  private waitForLive(slug: string): { done: Promise<void>; cancel: () => void } {
-    let finish: () => void = () => undefined;
+  private noteLiveCommit(commit: string): void {
+    this.recentLiveCommits.set(commit, Date.now() + 5 * 60_000);
+    for (const [sha, expires] of this.recentLiveCommits) {
+      if (expires < Date.now()) this.recentLiveCommits.delete(sha);
+    }
+  }
+
+  private isRecentLive(commit: string): boolean {
+    const expires = this.recentLiveCommits.get(commit);
+    if (expires === undefined) return false;
+    if (expires < Date.now()) {
+      this.recentLiveCommits.delete(commit);
+      return false;
+    }
+    return true;
+  }
+
+  private waitForLive(
+    slug: string,
+    commit: string | null,
+  ): { done: Promise<void>; cancel: () => void } {
+    if (commit && this.isRecentLive(commit))
+      return { done: Promise.resolve(), cancel: () => undefined };
+    let finish!: () => void;
     const done = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    const listeners = this.waiting.get(slug) ?? new Set<() => void>();
-    this.waiting.set(slug, listeners);
-    const stop = () => {
-      clearTimeout(timer);
-      listeners.delete(finish);
-      if (listeners.size === 0) this.waiting.delete(slug);
-      finish();
+    const waiter: LiveWaiter = {
+      slug,
+      commit,
+      resolve: () => {
+        this.removeWaiter(waiter);
+        finish();
+      },
+      cancel: () => {
+        this.removeWaiter(waiter);
+        finish();
+      },
+      timer: setTimeout(() => waiter.resolve(), this.options.publishWaitMs ?? 60_000),
     };
-    listeners.add(stop);
-    // Past this the page is merged and will go live; answering is better than hanging.
-    const timer = setTimeout(stop, this.options.publishWaitMs ?? 60_000);
-    return { done, cancel: stop };
+    const listeners = this.waiting.get(slug) ?? new Set<LiveWaiter>();
+    listeners.add(waiter);
+    this.waiting.set(slug, listeners);
+    return { done, cancel: () => waiter.cancel() };
+  }
+
+  private removeWaiter(waiter: LiveWaiter): void {
+    clearTimeout(waiter.timer);
+    const listeners = this.waiting.get(waiter.slug);
+    if (!listeners) return;
+    listeners.delete(waiter);
+    if (listeners.size === 0) this.waiting.delete(waiter.slug);
+  }
+
+  /**
+   * Refresh and invalidate the cache after a confirmed merge. On failure this does not
+   * throw (the merge is still success); it clears nothing and retries in the background.
+   */
+  private async refreshStoreForSlugs(slugs: string[]): Promise<boolean> {
+    try {
+      await this.store.refresh();
+      for (const slug of slugs) this.published.delete(slug);
+      return true;
+    } catch (error) {
+      this.logger?.error(
+        { err: error, slugs },
+        'refresh failed after a confirmed merge; keeping the last good cache and retrying',
+      );
+      this.scheduleRefreshRetry(slugs, 0);
+      return false;
+    }
+  }
+
+  private scheduleRefreshRetry(slugs: string[], attempt: number): void {
+    if (attempt >= 2) {
+      this.logger?.error(
+        { slugs, attempt },
+        'refresh retries exhausted; the page is merged but the cache may be stale until a later refresh',
+      );
+      return;
+    }
+    const timer = setTimeout(
+      () => {
+        void this.refreshStoreForSlugs(slugs).then((ok) => {
+          if (!ok) this.scheduleRefreshRetry(slugs, attempt + 1);
+        });
+      },
+      5_000 * (attempt + 1),
+    );
+    timer.unref?.();
   }
 
   async reject(id: string): Promise<void> {
