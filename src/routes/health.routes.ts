@@ -1,8 +1,8 @@
 import { Router } from 'express';
 
 /**
- * ALB target-group health check (codepipeline/configs/common.yaml). The service keeps no
- * database, so being able to answer is the whole check.
+ * Health endpoint. The service keeps no database, so being able to answer is
+ * the whole check.
  */
 export function healthRouter(): Router {
   const router = Router();

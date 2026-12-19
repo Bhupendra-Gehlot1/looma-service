@@ -91,7 +91,7 @@ export function sameOriginGuard(allowed: (origin: string) => boolean): RequestHa
   };
 }
 
-/** "bhupendra.gehlot@cred.club" → "Bhupendra Gehlot". */
+/** "bhupendra.gehlot@example.test" → "Bhupendra Gehlot". */
 export function nameFromEmail(email: string): string {
   const local = email.split('@')[0] ?? email;
   return local

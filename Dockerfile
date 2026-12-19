@@ -1,11 +1,10 @@
-ARG BIMG_TAG=core
-FROM credsre/node22-kms:${BIMG_TAG} AS builder
+FROM node:22-bookworm-slim AS builder
 
 WORKDIR /workdir
 
 ENV NODE_ENV=development
 
-# Manifests first, so dependency install caches independently of source changes.
+# Manifests first, so the dependency layer caches independently of source changes.
 COPY package.json package-lock.json .npmrc ./
 
 RUN npm ci --include=dev --ignore-scripts
@@ -14,8 +13,7 @@ COPY . .
 
 RUN npm run build
 
-ARG BIMG_TAG=core
-FROM credsre/node22-kms:${BIMG_TAG} AS runtime
+FROM node:22-bookworm-slim AS runtime
 
 WORKDIR /workdir
 

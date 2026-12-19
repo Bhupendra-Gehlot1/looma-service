@@ -13,9 +13,8 @@ import { ownPagesRouter, publicPagesRouter, userPagesRouter } from './routes/pag
 import { errorHandler, notFoundHandler } from './middlewares/error-handler';
 
 /**
- * Every route is served under this prefix, matching the platform ALB path and
- * the health check in codepipeline/configs/common.yaml. So a published page is
- * reached as:
+ * Every route is served under this prefix, matching the service's public path.
+ * A published page is reached as:
  *   /looma-service/content/pages/{slug}
  */
 export const GLOBAL_PREFIX = '/looma-service';
@@ -39,7 +38,8 @@ export function createApp(container: Container): Express {
   const { config, logger, services } = container;
   const app = express();
 
-  // Trust the platform ALB so req.ip and req.protocol reflect the real client.
+  // Trust the reverse proxy in front of the service so req.ip and req.protocol
+  // reflect the real client.
   app.set('trust proxy', true);
   // Nothing here serves HTML, so the header adds noise only.
   app.disable('x-powered-by');
@@ -48,7 +48,7 @@ export function createApp(container: Container): Express {
     pinoHttp({
       logger,
       // One short line per request, e.g. "GET /looma-service/content/x/y 404 12ms".
-      // The ALB probe is skipped — it would drown everything else.
+      // The health endpoint is skipped — it would drown everything else.
       autoLogging: { ignore: (req) => req.url === `${GLOBAL_PREFIX}/health` },
       quietReqLogger: true,
       serializers: { req: () => undefined, res: () => undefined },
@@ -94,7 +94,7 @@ export function createApp(container: Container): Express {
 
   const router = express.Router();
 
-  // Unauthenticated: the ALB probe.
+  // Unauthenticated: the health endpoint.
   router.use('/health', healthRouter());
 
   // Sign-in, public by nature. Only when Looma signs people in itself.

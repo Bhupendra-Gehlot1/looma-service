@@ -36,7 +36,7 @@ export const envSchema = z
     /**
      * How the Management API learns who the editor is.
      *
-     * `jwt` (default): Looma signs people in itself, with no Kong plugin and no auth-authz.
+     * `jwt` (default): Looma signs people in itself, with no gateway and no external IdP.
      * POST /auth/login checks an email and password against LOOMA_USERS (scrypt
      * hashes) and returns a JWT; every Management API call then carries it as
      * `Authorization: Bearer`. No roles: whoever can sign in can do everything.
@@ -45,7 +45,7 @@ export const envSchema = z
      * refused below when NODE_ENV=production.
      */
     AUTH_MODE: z.enum(['jwt', 'local']).default('jwt'),
-    LOCAL_EDITOR_EMAIL: z.email().default('local.editor@cred.club'),
+    LOCAL_EDITOR_EMAIL: z.email().default('local.editor@example.com'),
 
     /**
      * Browser origins allowed to call this service, comma-separated, exact matches only
@@ -65,21 +65,22 @@ export const envSchema = z
 
     /**
      * AUTH_MODE=jwt only. Signs the session tokens, so anyone holding it can
-     * sign in as anyone: a real secret from SSM.
+     * sign in as anyone: a real secret from the deployment secret store.
      */
     JWT_SECRET: z.string().min(32, 'must be at least 32 characters').optional(),
     /** Short-lived access token, sent as an HttpOnly cookie. */
     JWT_ACCESS_TTL_SECONDS: z.coerce.number().int().min(60).max(86_400).default(900),
     /** Long-lived refresh token (HttpOnly cookie, only sent to /auth). Rotated on every refresh. */
     JWT_REFRESH_TTL_SECONDS: z.coerce.number().int().min(300).max(7_776_000).default(2_592_000),
-    /** Parent domain for the session cookies when the admin UI and this service are on sibling hosts (e.g. `.stg.dreamplug.net`). Unset: host-only cookies (localhost). */
+    /** Parent domain for the session cookies when the admin UI and this service are on sibling hosts. Unset: host-only cookies (localhost). */
     COOKIE_DOMAIN: z.string().min(1).optional(),
     /** Secure cookies. Default: on in production. */
     COOKIE_SECURE: z.enum(['true', 'false']).optional(),
     /**
      * Server secret mixed into every registered person's password before it is hashed, so the
      * account files kept in GitHub are useless without it. Unset: registration is off (the
-     * LOOMA_USERS people can still sign in). A real secret from SSM; changing it locks everyone out.
+     * LOOMA_USERS people can still sign in). A real secret from the deployment secret
+     * store; changing it locks everyone out.
      */
     PASSWORD_PEPPER: z.string().min(16, 'must be at least 16 characters').optional(),
     /** Folder of the pages repository (same branch as the pages) that holds one folder per username with its account file. Not a page directory: the site never reads it. */
@@ -90,7 +91,7 @@ export const envSchema = z
     /**
      * AUTH_MODE=jwt only. The admins (they may also edit the guest pages) — everyone else registers
      * and only edits their own folder. Who can sign in as an admin: a JSON list of
-     * `{ "username", "name"?, "passwordHash" }`, kept as one SSM secret. Hashes come
+     * `{ "username", "name"?, "passwordHash" }`, kept as one secret. Hashes come
      * from `npm run user:hash`; no password is ever stored. Removing someone from
      * the list (and redeploying) ends their access.
      */
@@ -135,11 +136,11 @@ export const envSchema = z
       .default('content/users'),
     /** Remote (name or URL, e.g. GitHub) the base branch is pushed to when a change is approved. */
     PAGES_GIT_REMOTE: z.string().optional(),
-    /** Token for PAGES_GIT_REMOTE when it is https and private (a GitHub token). A secret: SSM, never logged. */
+    /** Token for PAGES_GIT_REMOTE when it is https and private (a GitHub token). A secret: the deployment secret store, never logged. */
     PAGES_GIT_TOKEN: z.string().min(1).optional(),
     /**
      * Sign in to GitHub as a GitHub App instead of with PAGES_GIT_TOKEN: tokens last about an
-     * hour and are renewed automatically. Set all three (SSM), or none. The key may be PEM
+     * hour and are renewed automatically. Set all three (deployment secret store), or none. The key may be PEM
      * text or the PEM base64-encoded.
      */
     PAGES_GITHUB_APP_ID: z.string().min(1).optional(),

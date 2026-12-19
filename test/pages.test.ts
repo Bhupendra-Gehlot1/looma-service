@@ -16,8 +16,14 @@ import { githubRepoOf, type GithubPrs } from '../src/services/pages-github';
 import { DecapService } from '../src/services/decap.service';
 import { PagesService } from '../src/services/pages.service';
 
-const asha = { id: 'asha', username: 'asha', email: 'asha@cred.club', name: 'Asha', admin: true };
-const ben = { id: 'ben', username: 'ben', email: 'ben@cred.club', name: null, admin: true };
+const asha = {
+  id: 'asha',
+  username: 'asha',
+  email: 'asha@example.test',
+  name: 'Asha',
+  admin: true,
+};
+const ben = { id: 'ben', username: 'ben', email: 'ben@example.test', name: null, admin: true };
 
 let root: string;
 before(() => {
@@ -54,9 +60,9 @@ describe('page file format', () => {
 
   it('reads the front matter an editor writes: other quoting, extra fields, lists', () => {
     const text =
-      "---\nlayout: people\ntitle: 'Humans of CRED'\npeople:\n  - name: Raunak\n    role: frontend\n---\nbody\n";
+      "---\nlayout: people\ntitle: 'Humans of the team'\npeople:\n  - name: Raunak\n    role: frontend\n---\nbody\n";
     const page = parsePage(text);
-    assert.equal(page.title, 'Humans of CRED');
+    assert.equal(page.title, 'Humans of the team');
     assert.equal(page.body, 'body');
     assert.deepEqual(page.fields.people, [{ name: 'Raunak', role: 'frontend' }]);
     assert.equal(page.fields.layout, 'people');
@@ -96,7 +102,7 @@ describe('pages in git (maker/checker)', () => {
     assert.deepEqual(await store.list(), []);
     await assert.rejects(store.get('terms'), NotFoundError);
     assert.equal((await store.changes()).length, 1);
-    assert.equal(change.maker.email, 'asha@cred.club');
+    assert.equal(change.maker.email, 'asha@example.test');
 
     const page = await store.approve(change.id, ben);
     assert.equal(page.body, 'First draft');
@@ -110,7 +116,7 @@ describe('pages in git (maker/checker)', () => {
     assert.equal(git(gitDir, 'log', '-1', '--format=%an|%cn', 'main').trim(), 'Asha|ben');
     assert.match(
       git(gitDir, 'log', '-1', '--format=%B', 'main'),
-      /Looma-Approved-By: ben@cred\.club/,
+      /Looma-Approved-By: ben@example\.test/,
     );
   });
 
@@ -126,7 +132,7 @@ describe('pages in git (maker/checker)', () => {
     const change = await store.submit('terms', 'Terms', 'x', null, asha);
     await assert.rejects(store.approve(change.id, asha), ForbiddenError);
     await assert.rejects(
-      store.approve(change.id, { ...asha, email: 'ASHA@cred.club' }),
+      store.approve(change.id, { ...asha, email: 'ASHA@example.test' }),
       ForbiddenError,
     );
     assert.deepEqual(await store.list(), []);
@@ -294,8 +300,8 @@ describe('PagesService', () => {
 describe('GitHub pull requests for changes', () => {
   it('reads the repo from a github.com remote and ignores anything else', () => {
     assert.equal(
-      githubRepoOf('https://github.com/dreamplug-tech/looma-templates.git'),
-      'dreamplug-tech/looma-templates',
+      githubRepoOf('https://github.com/example/looma-templates.git'),
+      'example/looma-templates',
     );
     assert.equal(githubRepoOf('git@github.com:o/r.git'), 'o/r');
     assert.equal(githubRepoOf('/tmp/some/remote.git'), null);
@@ -517,7 +523,7 @@ describe('publishing through GitHub checks', () => {
     // Git runs a few commands before the merge happens; wait for it, not for a fixed time.
     for (let i = 0; i < 100 && merged.length === 0; i++)
       await new Promise((r) => setTimeout(r, 50));
-    assert.deepEqual(merged, ['ben@cred.club']);
+    assert.deepEqual(merged, ['ben@example.test']);
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(answered, false, 'waits while the page is going live');
     await pages.markLive(['terms']);

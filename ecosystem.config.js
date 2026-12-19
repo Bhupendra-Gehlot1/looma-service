@@ -1,4 +1,4 @@
-// PM2 process config — matches the org pattern (see web-bankstack-unified).
+// PM2 process config for the service.
 module.exports = {
   apps: [
     {

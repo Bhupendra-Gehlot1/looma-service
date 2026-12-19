@@ -38,7 +38,7 @@ export function createLogger(config: AppConfig): Logger {
   return pino({
     level: config.LOG_LEVEL,
     // Pretty output locally; newline-delimited JSON in production so the
-    // platform log shipper can parse it into Grafana (build-plan §7).
+    // platform log shipper can parse it.
     ...(config.isProduction
       ? {}
       : { transport: { target: 'pino-pretty', options: { colorize: true, singleLine: false } } }),

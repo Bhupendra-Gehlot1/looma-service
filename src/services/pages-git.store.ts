@@ -595,8 +595,8 @@ export class GitPagesStore {
       await this.head();
     } catch {
       const env = {
-        ...identityEnv('AUTHOR', { email: 'looma-service@cred.club', name: 'looma-service' }),
-        ...identityEnv('COMMITTER', { email: 'looma-service@cred.club', name: 'looma-service' }),
+        ...identityEnv('AUTHOR', { email: 'looma-service@localhost', name: 'looma-service' }),
+        ...identityEnv('COMMITTER', { email: 'looma-service@localhost', name: 'looma-service' }),
       };
       const commit = (
         await this.git(['commit-tree', EMPTY_TREE, '-F', '-'], {
