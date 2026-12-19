@@ -16,7 +16,7 @@ this service talks to git/GitHub itself. Allowed browser origins are listed in
    can publish; other signed-in people can approve their own changes unless a checker
    is required.
 2. **Save** in Decap makes the bot (GitHub App "Looma Publisher") push `cms/<id>` and
-   open a pull request into `develop`. The PR body and commits carry the saver's name
+   open a pull request into `main`. The PR body and commits carry the saver's name
    and email.
 3. The `validate-pages` workflow runs on the PR. Decap shows _In review_ until the
    checks are green, then _Ready_. Publish is refused while checks run or fail.
