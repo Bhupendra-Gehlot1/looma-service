@@ -1,148 +1,192 @@
 # looma-service
 
-Backend for Looma's **pages**. A page is a Markdown file in git (`looma-templates`,
-`content/pages/<slug>.md`), edited in [Decap CMS](https://decapcms.org) and published
-through GitHub checks. There is **no database**: no MySQL, no documents, no audit table.
-GitHub is the audit trail.
+Backend for **Looma**, a small Markdown CMS. A page is a Markdown file in git
+([`looma-templates`](https://github.com/Bhupendra-Gehlot1/looma-templates)), edited in
+[Decap CMS](https://decapcms.org) and published through GitHub pull requests and checks.
+There is **no database**: git is the store and GitHub is the audit trail.
 
-The admin UI (`web-looma`) calls this service directly. There is no API gateway
-or external IdP in front of it: browser requests go from the UI to this service, and
-this service talks to git/GitHub itself. Allowed browser origins are listed in
-`CORS_ALLOWED_ORIGINS`.
+| Part                | Where                                                                       |
+| ------------------- | --------------------------------------------------------------------------- |
+| **looma-service** (this) | https://looma-service.onrender.com/looma-service/health                |
+| Admin UI            | https://looma-cms.netlify.app/ — [repo](https://github.com/Bhupendra-Gehlot1/looma) |
+| Content repo        | [looma-templates](https://github.com/Bhupendra-Gehlot1/looma-templates)     |
+
+Every route lives under the `/looma-service` prefix; the bare host (`/`) returns 404 by design.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  UI[looma UI on Netlify] -->|/looma-service/* proxy| S[looma-service on Render]
+  S -->|GitHub App: push cms/<id>, open PR, merge| R[(looma-templates)]
+  R -->|validate-pages check on the PR| R
+  R -->|page-live workflow: POST /internal/pages/published| S
+  S -->|cached reads| P[Public pages]
+```
+
+- A local bare git clone (`PAGES_GIT_DIR`) is a working cache. On startup and before every write it is
+  re-synced from `PAGES_GIT_REMOTE`, so the **remote is the source of truth** and the local disk can be
+  thrown away.
+- Auth is Looma's own username/password sign-in with JWT session cookies. No external IdP, no gateway.
 
 ## How a page goes live
 
-1. Sign-in: Looma's own password sign-in (below). There are no publishing roles or
-   maker/checker rules: anyone signed in, including a guest session, can publish their
-   own change. Admins (`LOOMA_USERS`) can also edit the public guest pages.
-2. **Save** in Decap makes the bot (GitHub App "Looma Publisher") push `cms/<id>` and
-   open a pull request into `main`. The PR body and commits carry the saver's name
-   and email.
-3. The `validate-pages` workflow runs on the PR. Decap shows _In review_ until the
-   checks are green, then _Ready_. Publish is refused while checks run or fail.
-4. **Publish** merges the PR through the GitHub API (`Looma-Maker` and
-   `Looma-Published-By` trailers on the commit), then waits (default 60s) for the
-   page-live callback.
-5. The `page-live` workflow in looma-templates calls
-   `POST /looma-service/internal/pages/published` with `x-looma-callback-secret`. The
-   cache clears and Publish returns.
+1. **Sign in** (see below). Anyone signed in, including a guest session, can publish their own change.
+   Admins (`LOOMA_USERS`) can also edit the public guest pages.
+2. **Save** in Decap makes the bot (the "Looma Publisher" GitHub App) push a `cms/<id>` branch and open a
+   pull request into `main`. The PR and commits carry the saver's name.
+3. The `validate-pages` workflow runs on the PR. Decap shows _In review_ until the check is green, then
+   _Ready_. Publish is refused while checks run or fail.
+4. **Publish** merges the PR through the GitHub API (`Looma-Maker` / `Looma-Published-By` trailers), then
+   waits up to `PAGES_PUBLISH_WAIT_MS` for the callback.
+5. The `page-live` workflow posts `{ slugs, commit }` to `POST /looma-service/internal/pages/published`
+   with the shared secret. The service clears its cache and resolves the waiting Publish. The callback
+   must carry the merge commit SHA; a callback without it does not release a waiting Publish.
 
-Without GitHub publishing (`PAGES_PUBLISH_VIA_PR=false`), any editor can approve and
-publish a change directly in the local bare repository.
+With `PAGES_PUBLISH_VIA_PR=false`, any editor approves and publishes directly in the local bare repo
+(local development only).
 
-## Sign-in, registration and guests (`AUTH_MODE=jwt`)
+## Sign-in, registration and guests
 
-Username and password only, no email. Sessions are JWTs and nothing else, sent as
-HttpOnly, SameSite=Lax cookies (never in a response body, never readable by script):
+Set `AUTH_MODE=jwt`. Username and password only, no email. Sessions are JWTs sent as `HttpOnly`,
+`SameSite=Lax` cookies and never appear in a response body:
 
-- `looma_at`: access token, short-lived (`JWT_ACCESS_TTL_SECONDS`, 15 min), sent to
-  the whole service.
-- `looma_rt`: refresh token, long-lived (`JWT_REFRESH_TTL_SECONDS`, 30 days), sent
-  only to `/auth` and rotated every time it is used. Removing an account takes effect
-  at its next refresh.
+- `looma_at`: access token, 15 minutes (`JWT_ACCESS_TTL_SECONDS`), sent to the whole service.
+- `looma_rt`: refresh token, 30 days (`JWT_REFRESH_TTL_SECONDS`), sent only to `/auth`, rotated on use.
 
-| Route                 | Purpose                                                    |
-| --------------------- | ---------------------------------------------------------- |
-| `POST /auth/register` | `{ username, password }`: creates the account and signs in |
-| `POST /auth/login`    | `{ username, password }`; rate limited                     |
-| `POST /auth/refresh`  | New access + refresh cookies from the refresh cookie       |
-| `POST /auth/logout`   | Clears both cookies                                        |
-| `GET /auth/options`   | `{ registration }`: whether the UI should offer Register   |
-| `POST /auth/guest`    | Starts a guest session (no account)                        |
+**Accounts live in git**: `accounts/<username>/account.md` on the pages branch, holding a scrypt hash of
+`HMAC-SHA256(PASSWORD_PEPPER, password)`. With `PASSWORD_PEPPER` unset, registration is off.
 
-**Accounts live in GitHub**: `accounts/<username>/account.md` on the pages branch,
-holding a scrypt hash of `HMAC-SHA256(PASSWORD_PEPPER, password)`. No email, no plain
-password, and the file is useless without the pepper. Unset `PASSWORD_PEPPER` and
-registration is off.
+| Kind       | Can do                                                                                                   |
+| ---------- | -------------------------------------------------------------------------------------------------------- |
+| Guest      | Starts with one click (`POST /auth/guest`), adds **new** pages under `content/pages/`; cannot change a guest page that is already live |
+| Registered | Gets `content/users/<username>/`; only they can write there; published pages have a public link at `/<username>/<slug>` (not listed anywhere) |
+| Admin      | Listed in `LOOMA_USERS` (`npm run user:hash` creates the entry); can also edit guest pages              |
 
-**Guests** need nothing: choose "Browse as guest" for a guest session. A guest can add
-new pages to `content/pages/<slug>.md` but cannot change a guest page that is already
-live; admins (`LOOMA_USERS`, `{ username, name?, passwordHash }`; `npm run user:hash`)
-can edit guest pages. Everyone else who registers gets a folder,
-`content/users/<username>/<slug>.md`, that only they can write (and read through the
-management API `GET /content/me/pages[/:slug]`); published pages also have a public
-link at `/<username>/<slug>` but are not listed on `/guest`. The service refuses a
-write into anyone else's folder.
-
-Browsers on a sibling origin call this service with credentials: list the UI origin in
-`CORS_ALLOWED_ORIGINS`, set `COOKIE_DOMAIN` to the shared parent domain when needed,
-and writes from any other origin are refused (CSRF).
+The service refuses a write into anyone else's folder.
 
 ## Routes (all under `/looma-service`)
 
-| Route                            | Auth                      | Purpose                                       |
-| -------------------------------- | ------------------------- | --------------------------------------------- |
-| `GET /health`                    | none                      | Health check                                  |
-| `GET /content/pages`             | none                      | Index of published pages (slug, title)        |
-| `GET /content/pages/:slug`       | none                      | Published page, read by the public site       |
-| `GET /content/me/pages[/:slug]`  | session cookie            | The signed-in person's own published pages    |
-| `GET /admin/me`                  | session cookie            | `{ username, name, admin }`                   |
-| `POST /admin/decap`              | session cookie            | Decap `proxy` backend (`{action, params}`)    |
-| `POST /internal/pages/published` | `x-looma-callback-secret` | Page-live callback; only if the secret is set |
+| Route                              | Auth                      | Purpose                                              |
+| ---------------------------------- | ------------------------- | ---------------------------------------------------- |
+| `GET /health`                      | none                      | Health check                                         |
+| `POST /auth/register`              | none                      | `{ username, password }`: create account, sign in   |
+| `POST /auth/login`                 | none (rate limited)       | `{ username, password }`                             |
+| `POST /auth/guest`                 | none (rate limited)       | Start a guest session                                |
+| `POST /auth/refresh`               | refresh cookie            | New cookies; rotates the refresh token               |
+| `POST /auth/logout`                | none                      | Clears both cookies                                  |
+| `GET /auth/options`                | none                      | `{ registration }`: whether Register is offered      |
+| `GET /content/pages`               | none                      | Index of published guest pages                       |
+| `GET /content/pages/:slug`         | none                      | One published guest page                             |
+| `GET /content/users/:username/:slug` | none                    | One person's published page (link only, no index)    |
+| `GET /content/me/pages[/:slug]`    | session cookie            | The signed-in person's own published pages           |
+| `GET /admin/me`                    | session cookie            | `{ username, name, admin }`                          |
+| `POST /admin/decap`                | session cookie            | Decap `proxy` backend (`{ action, params }`)         |
+| `POST /internal/pages/published`   | `x-looma-callback-secret` | page-live callback (exists only if the secret is set) |
+
+State-changing requests from an origin not in `CORS_ALLOWED_ORIGINS` are refused (CSRF).
+
+## Configuration
+
+Copy `.env.example` to `.env` for local work. In deployment, set the same names in the host's
+environment settings; never commit secrets.
+
+| Variable | Required | Notes |
+| --- | --- | --- |
+| `NODE_ENV` | yes | `production` in the Docker image |
+| `APP_ENVIRONMENT` | no | Label for logs (`production`) |
+| `PORT` | no | Default 4000. On Render set `PORT=4000` explicitly to match the image |
+| `AUTH_MODE` | yes | `jwt` in production. `local` makes every request an anonymous editor and is **refused when `NODE_ENV=production`** |
+| `JWT_SECRET` | with `jwt` | 32+ characters (`openssl rand -hex 32`) |
+| `PASSWORD_PEPPER` | for registration | 16+ characters. **Never change it**: it locks every registered user out |
+| `LOOMA_USERS` | with `jwt` | JSON list of admins with scrypt hashes. Required if no `PASSWORD_PEPPER` |
+| `CORS_ALLOWED_ORIGINS` | yes (prod) | Exact origins, comma-separated, no trailing slash: `https://looma-cms.netlify.app` |
+| `COOKIE_DOMAIN` | no | Leave unset: behind the Netlify proxy cookies are host-only |
+| `COOKIE_SECURE` | no | Defaults to `true` in production |
+| `PAGES_GIT_DIR` | yes | Bare repo path, e.g. `/tmp/looma-pages.git`. Without it the service boots **but has no pages or editor routes** |
+| `PAGES_GIT_REMOTE` | yes | `https://github.com/Bhupendra-Gehlot1/looma-templates.git` |
+| `PAGES_BASE_BRANCH` | no | `main` (must match the UI's `VITE_PAGES_BASE_BRANCH`) |
+| `PAGES_PUBLISH_VIA_PR` | yes (prod) | `true`. If the remote or GitHub credentials are wrong this can silently fall back to direct publishing, so check the boot log |
+| `PAGES_PUBLISH_WAIT_MS` | no | Default 60000. **Use 20000** behind Netlify (its proxy times out at 26 s) |
+| `PAGES_CALLBACK_SECRET` | yes (prod) | 16+ characters; must equal the repo secret `LOOMA_CALLBACK_SECRET` |
+| `PAGES_GITHUB_APP_ID`, `PAGES_GITHUB_APP_INSTALLATION_ID`, `PAGES_GITHUB_APP_PRIVATE_KEY` | yes (prod) | Set all three or none. Key is PEM or base64 PEM. (`PAGES_GIT_TOKEN` is the token alternative.) |
+| `DELIVERY_CACHE_MAX_AGE_SECONDS` | no | `Cache-Control` max-age on public pages (60) |
+
+Also available: `PAGES_CONTENT_DIR`, `PAGES_USERS_DIR`, `ACCOUNTS_DIR`, `LOG_LEVEL`,
+`JWT_ACCESS_TTL_SECONDS`, `JWT_REFRESH_TTL_SECONDS`. See `.env.example`.
 
 ## Run locally
+
+Requires Node 22+ and `git`.
 
 ```sh
 cp .env.example .env
 npm ci
-npm run dev      # http://localhost:4000/looma-service
+npm run dev          # http://localhost:4000/looma-service/health
 npm test
 ```
 
-`AUTH_MODE=local` (the example default) makes every request the configured
-`LOCAL_EDITOR_EMAIL`, which is the fastest way to try the UI. For a realistic login,
-set `AUTH_MODE=jwt`, generate `JWT_SECRET` and `PASSWORD_PEPPER`, and add an admin to
-`LOOMA_USERS` with `npm run user:hash`.
+`AUTH_MODE=local` (the example default) is the fastest way to try the UI. For a realistic login set
+`AUTH_MODE=jwt`, generate `JWT_SECRET` and `PASSWORD_PEPPER`, and create an admin entry:
 
-Set `PAGES_GIT_DIR` (a bare repo path) and optionally `PAGES_GIT_REMOTE` to turn the
-pages flow on. See `.env.example` for every setting, including the GitHub App
-(`PAGES_GITHUB_APP_ID`, `PAGES_GITHUB_APP_INSTALLATION_ID`,
-`PAGES_GITHUB_APP_PRIVATE_KEY`; PEM or base64 PEM), `PAGES_PUBLISH_VIA_PR`,
-`PAGES_CALLBACK_SECRET` and `PAGES_PUBLISH_WAIT_MS`.
+```sh
+npm run user:hash    # prints a scrypt hash for LOOMA_USERS
+```
 
-`CORS_ALLOWED_ORIGINS` (env, comma-separated, exact matches) is the allow-list of
-browser origins, for example the admin UI's address. It replaces any gateway CORS
-plugin. With no gateway, the UI's origin must be listed explicitly.
+| Script | Does |
+| --- | --- |
+| `npm run dev` | `tsx watch` |
+| `npm run build` / `npm start` | Compile to `dist/`, run `node dist/server.js` |
+| `npm run typecheck` / `lint` / `format:check` | Static checks |
+| `npm test` | Node's test runner (`test/**/*.test.ts`) |
 
-## PR publishing and durability
+## Deploy (Render)
 
-With `PAGES_PUBLISH_VIA_PR=true`, Publish is refused until the PR checks pass, then
-Looma merges the PR and waits for the `page-live` callback. This needs:
+- **Runtime:** Docker (the `Dockerfile` is two-stage, installs `git`, runs under `pm2-runtime`).
+- **Health check path:** `/looma-service/health`.
+- **Instances: exactly one.** Rate limits, the publish-wait and the registration lock live in memory.
+  Do not enable autoscaling or run more than one instance.
+- **Plan:** a paid instance. The free plan spins down after 15 minutes idle (about a minute to wake) and its
+  disk is wiped on restart. State is recoverable from `PAGES_GIT_REMOTE`, but a cold start behind the
+  Netlify proxy will time out the first request.
+- Set the variables above in Render's Environment tab. GitHub Actions calls this service **directly** at
+  `https://looma-service.onrender.com/looma-service/internal/pages/published`, not through Netlify.
+- `trust proxy` is on, so the client IP comes from `X-Forwarded-For`. Behind Netlify **and** Render, check
+  that rate limits are per person and not shared by everyone.
 
-- `PAGES_GIT_REMOTE` pointing at the content repo (GitHub) plus a token or GitHub App
-  credentials (`PAGES_GITHUB_APP_*`), and `PAGES_CALLBACK_SECRET` shared with the
-  looma-templates repository secret `LOOMA_CALLBACK_SECRET`.
-- the `validate-pages` workflow on `main`. With no checks, GitHub reports the PR as
-  pending and Publish stays refused. `page-live` sends the merge commit; a callback
-  without that commit no longer resolves a waiting Publish.
-- a durable `PAGES_GIT_DIR` (persistent disk) or the remote. `PAGES_GIT_DIR` alone is
-  ephemeral on Render and is lost on restart/redeploy; accounts live in the same
-  repository (`accounts/<username>/account.md`), so they are lost too.
+### Content repo requirements (`looma-templates`)
 
-In production also use `AUTH_MODE=jwt`, `COOKIE_SECURE=true`, an exact
-`CORS_ALLOWED_ORIGINS`, and real `JWT_SECRET`/`PASSWORD_PEPPER` values.
+- The GitHub App needs: Contents (read/write), Pull requests (read/write), Checks (read), Commit statuses
+  (read), Metadata (read), installed on that repo only.
+- Merge commits must be allowed (Publish uses the merge method).
+- Workflows `validate-pages` (on pull requests) and `page-live` (on push to `main`) must exist on `main`.
+  With no checks at all GitHub reports the PR as pending and Publish stays refused.
+- Do not require pull requests or status checks on `main` without letting the App bypass them: account
+  registration commits straight to `main`.
+- Keep the repo **private**. It holds account password hashes and people's drafts.
 
-## Environments
+## Troubleshooting
 
-Values come from two places: the checked-in `.env.example` (names and defaults, no
-secrets) and the deployment's secret store for real values.
+| Symptom | Check |
+| --- | --- |
+| Boot fails with `EnvValidationError` | The message lists the missing variable (`JWT_SECRET`, `LOOMA_USERS`, …) |
+| `/admin/decap` and `/content/pages` are 404 | `PAGES_GIT_DIR` is not set |
+| Publish never waits for checks | `PAGES_PUBLISH_VIA_PR` off, or the remote/credentials not valid |
+| Publish returns "merged, going live" | The `page-live` callback did not arrive: secret mismatch, wrong URL, or the workflow failed |
+| 403 on register/save | Origin not in `CORS_ALLOWED_ORIGINS` |
+| Everyone is rate limited at once | All requests share one IP behind the two proxies; adjust `trust proxy` |
 
-| Environment          | How to get the values                                                                                                                                                          | Notes                                                                                                                                    |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| local                | `cp .env.example .env`, then generate `JWT_SECRET`, `PASSWORD_PEPPER`, and any `LOOMA_USERS` hash with the npm scripts.                                                        | `AUTH_MODE=local` skips login entirely. Use a temporary bare repo for `PAGES_GIT_DIR`.                                                   |
-| staging / production | Inject the same variable names from the platform secret manager (for example AWS Systems Manager Parameter Store, Vault, or your host's secret feature). Do not commit `.env`. | Use `AUTH_MODE=jwt`, `COOKIE_SECURE=true`, and a real `JWT_SECRET`/`PASSWORD_PEPPER`. Set `CORS_ALLOWED_ORIGINS` to the exact UI origin. |
+## Project layout
 
-Secrets that must be provisioned per environment:
-
-- `JWT_SECRET` (32+ characters) — signs session tokens.
-- `PASSWORD_PEPPER` (16+ characters) — mixes registered passwords before hashing.
-- `LOOMA_USERS` — admin accounts as scrypt hashes, not passwords.
-- `PAGES_GITHUB_APP_ID`, `PAGES_GITHUB_APP_INSTALLATION_ID`,
-  `PAGES_GITHUB_APP_PRIVATE_KEY` — or `PAGES_GIT_TOKEN` for a GitHub token.
-- `PAGES_CALLBACK_SECRET` — shared secret with the page-live workflow.
-- `PAGES_GIT_TOKEN` — only when pushing to a private GitHub remote with a token.
-
-Rotate any secret that has been committed or shared. The callback URL for the
-looma-templates repo secret is
-`https://<host>/looma-service/internal/pages/published`; keep it off the public
-internet if possible.
+```
+src/
+  app.ts, server.ts, container.ts   wiring, listen, dependency graph
+  configs/        env schema (zod), dotenv loading
+  middlewares/    authenticate, same-origin guard, validation, errors
+  models/         request/response schemas
+  routes/         auth, admin (me, decap), content, internal, health
+  controllers/    thin HTTP handlers
+  services/       auth, accounts, pages, git store, GitHub App client
+scripts/hash-password.ts   creates LOOMA_USERS entries
+test/                      node:test suites
+```
